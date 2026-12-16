@@ -325,6 +325,8 @@ mod capture {
                     set(&|st| {
                         st.running = false;
                         st.level_dbfs = None;
+                        st.last_error = None;
+                        st.probably_denied = false;
                     });
                     log.info(None, "mic_paused");
                 }
@@ -345,7 +347,7 @@ mod capture {
             }
             if let Some(s) = &mut session {
                 pump(s, &frames, &log, &status);
-            } else {
+            } else if Instant::now() < next_poll {
                 std::thread::sleep(Duration::from_millis(50));
             }
             let now = Instant::now();
