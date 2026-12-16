@@ -69,6 +69,9 @@ pub fn configured_device(home: &Path) -> Result<Option<String>, String> {
 pub struct Mic {
     status: Arc<Mutex<MicStatus>>,
     stop: Arc<AtomicBool>,
+    /// While set, the stream is closed and not reopened (the listener is
+    /// muted or idle).
+    paused: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -78,6 +81,12 @@ impl Mic {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Closes the stream while `paused`, keeping the thread and the frames
+    /// channel; clearing it reopens the stream at once, not on the next poll.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     /// Starts capturing from `want` (by exact name; `None` for the built-in
@@ -91,16 +100,19 @@ impl Mic {
     ) -> std::io::Result<Self> {
         let status = Arc::new(Mutex::new(MicStatus::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let thread = std::thread::Builder::new()
             .name("naru-audio-mic".into())
             .spawn({
                 let status = status.clone();
                 let stop = stop.clone();
-                move || capture::supervise(want, log, frames, status, stop)
+                let paused = paused.clone();
+                move || capture::supervise(want, log, frames, status, stop, paused)
             })?;
         Ok(Self {
             status,
             stop,
+            paused,
             thread: Some(thread),
         })
     }
@@ -273,12 +285,24 @@ mod capture {
         zeros_since: Option<Instant>,
     }
 
+    impl Drop for Session {
+        /// cpal 0.15.3's CoreAudio stream for an enumerated (non-default)
+        /// device is kept alive by its own disconnect listener (the listener
+        /// closure holds a clone of the `Stream` that owns the listener), so
+        /// dropping it never stops the AudioUnit and the device stays
+        /// "running somewhere". Stop it explicitly.
+        fn drop(&mut self) {
+            let _ = self._stream.pause();
+        }
+    }
+
     pub(super) fn supervise(
         want: Option<String>,
         log: Arc<Logger>,
         frames: mpsc::Sender<Vec<f32>>,
         status: Arc<Mutex<MicStatus>>,
         stop: Arc<AtomicBool>,
+        paused: Arc<AtomicBool>,
     ) {
         let set = |f: &dyn Fn(&mut MicStatus)| update(&status, f);
         let host = cpal::default_host();
@@ -291,8 +315,34 @@ mod capture {
         let mut opened_once = false;
         // Devices that failed to open, and when.
         let mut failed: HashMap<String, Instant> = HashMap::new();
+        let mut was_paused = false;
 
         while !stop.load(Ordering::Relaxed) {
+            if paused.load(Ordering::Relaxed) {
+                if !was_paused {
+                    was_paused = true;
+                    drop(session.take());
+                    set(&|st| {
+                        st.running = false;
+                        st.level_dbfs = None;
+                    });
+                    log.info(None, "mic_paused");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if was_paused {
+                // Reopen now, not on the next poll; not a reconnect.
+                was_paused = false;
+                let now = Instant::now();
+                backoff = MIN_BACKOFF;
+                retry_at = now;
+                next_poll = now;
+                opened_once = false;
+                failed.clear();
+                down = Some((now, "resume".into()));
+                log.info(None, "mic_resumed");
+            }
             if let Some(s) = &mut session {
                 pump(s, &frames, &log, &status);
             } else {

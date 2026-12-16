@@ -442,6 +442,14 @@ fn heard(event: &Value) -> bool {
     )
 }
 
+/// Nothing captures while muted or idle: the stream is closed, and reopened
+/// at once for live or ambient.
+fn pause_for(mic: &SharedMic, mode: Mode) {
+    if let Some(mic) = mic.lock().unwrap().as_ref() {
+        mic.set_paused(matches!(mode, Mode::Muted | Mode::Idle));
+    }
+}
+
 /// The listener: `drive` with the mic in place of a socket. It follows its
 /// conversation's mode, and shuts the mic while any member's client plays a
 /// reply (and `ECHO_HOLD` after). Ends when the frames or the workers do.
@@ -459,6 +467,7 @@ async fn listen(
     forward: Option<UnboundedSender<Value>>,
 ) {
     let key = member.key.clone();
+    pause_for(&mic, live.mode());
     let mut behind = false;
     let why = loop {
         tokio::select! {
@@ -513,6 +522,7 @@ async fn listen(
                         }
                         let _ = input.send(Input::Flush);
                         live.set_mode(mode);
+                        pause_for(&mic, mode);
                     }
                     let speaking = anyone_speaking(&key);
                     if speaking != live.agent_speaking() {
